@@ -1,0 +1,19 @@
+cat > .gitignore << 'EOF'
+# Python
+__pycache__/
+*.pyc
+.venv*/
+.ipynb_checkpoints/
+
+# Data and output
+*.nc
+*.png
+*.pdf
+*.sav
+
+# Editor / system
+.vscode/
+.idea/
+.DS_Store
+EOF
+*.zip
