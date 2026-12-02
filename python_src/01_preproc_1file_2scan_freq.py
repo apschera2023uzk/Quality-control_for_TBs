@@ -46,8 +46,8 @@ def parse_arguments():
         # default=os.path.expanduser("~/PhD_data/scans/joyhat_raw_jun_jul_aug_sep/MWR_1C01_*.nc"),
         # default=os.path.expanduser("~/PhD_data/FESSTVaL_14GB/foghat/l1/*/*/fval_uzk_mwr00_l1_tb*.nc"),
         # default=os.path.expanduser("~/PhD_data/scans/vitII_site_eval/aachen_may26/MWR_1C01_aachen_*.nc"),
-
-        default=os.path.expanduser("/home/aki/PhD_data/vitII_data/MWR/sinthern/MWR_1C01_sinthern_20260729.nc"),
+        default=os.path.expanduser("/home/aki/PhD_data/vitII_data/MWR/juelich/sups_joy_mwr00_l1_tb_p00_20260903000015.nc"),
+        # default=os.path.expanduser("/home/aki/PhD_data/vitII_data/MWR/sinthern/MWR_1C01_sinthern_20260729.nc"),
         # default=os.path.expanduser("/home/aki/PhD_data/vitII_data/MWR/sinthern/MWR_1C01_sinthern_20260730.nc"),
 
         #default=os.path.expanduser("~/PhD_data/scans/vitII_site_eval/vettweiss_may26/MWR_1C01_vettweiss_*.nc"),
@@ -108,7 +108,81 @@ def _detect_flag_variable(ds):
         return "flag", "HDCP2/RPG"
     raise KeyError("No quality flag variable ('quality_flag' or 'flag') found in the dataset.")
 
+def exclude_flagged(ds, mode=FLAG_MODE, drop=False, nan_flag_is_bad=True, verbose=True):
+    """
+    Exclude flagged time steps from an MWR dataset (ACTRIS/E-PROFILE 'quality_flag' or HDCP2 'flag').
 
+    mode            : "strict" (any flag != 0), "rain" (rain flag only) or a list of flag names
+    drop            : True -> remove flagged time steps; False -> set them to NaN (time axis kept)
+    nan_flag_is_bad : treat time steps with a missing (NaN) flag as bad
+                      (not applied where _FillValue = 0 means "not flagged", as in HDCP2 files)
+    Returns (cleaned dataset, boolean mask of excluded time steps).
+    """
+    var, fmt = _detect_flag_variable(ds)
+    da = ds[var]
+
+    # HDCP2: _FillValue = 0 means "not flagged". xarray decodes these zeros to NaN,
+    # so they must be set back to 0 – otherwise every unflagged step counts as bad.
+    fill = da.encoding.get("_FillValue", da.attrs.get("_FillValue"))
+    try:
+        fill_is_zero = fill is not None and float(fill) == 0.0
+    except (TypeError, ValueError):
+        fill_is_zero = False
+    if fill_is_zero:
+        n_fill = int(da.isnull().sum())
+        da = da.fillna(0)
+        if verbose:
+            print(f"[{fmt}] '{var}': _FillValue = 0 (= not flagged) -> {n_fill:,} NaN set back to 0")
+
+    if bool(da.isnull().all()):
+        raise ValueError(f"Flag variable '{var}' contains only NaN – data quality cannot be checked.")
+
+    defs = _flag_definitions(da)
+    rain_names = [n for n in defs if "rain" in n.lower()]
+    if not rain_names:
+        raise ValueError(f"No rain flag defined in '{var}'. Available flags: {list(defs)}")
+
+    qf = da.fillna(0).astype("int64")          # bitwise operations need integers
+    if mode == "strict":
+        bad = qf != 0                          # also catches undocumented bits
+    else:
+        names = rain_names if mode == "rain" else list(mode)
+        unknown = set(names) - set(defs)
+        if unknown:
+            raise ValueError(f"Unknown flag names {sorted(unknown)}. Available: {list(defs)}")
+        bits = 0
+        for n in names:
+            bits |= int(defs[n])
+        bad = (qf & bits) != 0
+    if nan_flag_is_bad:
+        bad = bad | da.isnull()                # after the HDCP2 fix only real gaps remain NaN
+
+    other_dims = [d for d in bad.dims if d != "time"]          # e.g. 'frequency' in ACTRIS files
+    bad_t = bad.any(other_dims) if other_dims else bad
+
+    if verbose:
+        print(f"[{fmt}] '{var}', mode={mode!r}: excluding {int(bad_t.sum()):,} of "
+              f"{bad_t.sizes['time']:,} time steps ({100 * float(bad_t.mean()):.1f} %)")
+        for name, m in defs.items():
+            hit = (qf & int(m)) != 0
+            hit = hit.any(other_dims) if other_dims else hit
+            mark = "  <- rain" if name in rain_names else ""
+            print(f"    {name:42s} {100 * float(hit.mean()):6.2f} %{mark}")
+        n_nan = int(da.isnull().any(other_dims).sum()) if other_dims else int(da.isnull().sum())
+        if n_nan:
+            print(f"    {'missing flag (NaN)':42s} {100 * n_nan / bad_t.sizes['time']:6.2f} %"
+                  f"{'  -> excluded' if nan_flag_is_bad else '  -> kept'}")
+
+    if drop:
+        return ds.isel(time=~bad_t.values), bad_t
+
+    out = ds.copy()
+    skip = {var, f"{var}_status", "time_bnds"}
+    for v in out.data_vars:
+        if "time" in out[v].dims and v not in skip and np.issubdtype(out[v].dtype, np.number):
+            out[v] = out[v].where(~bad_t)
+    return out, bad_t
+'''
 def exclude_flagged(ds, mode=FLAG_MODE, drop=False, nan_flag_is_bad=True, verbose=True):
     """
     Exclude flagged time steps from an MWR dataset.
@@ -164,7 +238,7 @@ def exclude_flagged(ds, mode=FLAG_MODE, drop=False, nan_flag_is_bad=True, verbos
         if "time" in out[v].dims and v not in skip and np.issubdtype(out[v].dtype, np.number):
             out[v] = out[v].where(~bad_t)
     return out, bad_t
-
+'''
 ##############################################################################
 
 def determine_scan_slices(ds_in, ele_var="ele", azi_var="azi",

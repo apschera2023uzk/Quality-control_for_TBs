@@ -766,6 +766,7 @@ if __name__=="__main__":
 
     ####
     # ADDING CORRECTION:
+    time_t0 = ds["time"].mean().values
     ds["tilt_corr"] = xr.DataArray(
         dtbs_mod_all_elevs,
         dims=["elevation", "azimuth", "N_Channels"],
@@ -777,12 +778,24 @@ if __name__=="__main__":
         attrs={"long_name": "tilt correction", "units": "K",
                "comment": "Add this mask from TBs to receive tilt corrected values"}
     )
-    '''
-    tb_tilt_corr = np.full((len(ds0["time"]),len(ds0["elevation"]),\
-        len(ds0["azimuth"]),14), np.nan)
-    for i in range(len(ds0["time"])):
-        tb_tilt_corr[i,:,:,:] = tb[i,:,:,:]+dtbs_mod_all_elevs
-    '''
+    ds["tilt_angle"] = xr.DataArray(
+        np.array([tilt], dtype="float32"),
+        dims=["time_t"],
+        coords={"time_t": np.array([time_t0], dtype="datetime64[ns]")},
+        attrs={"long_name": "instrument tilt angle (magnitude of elevation offset)",
+               "units": "degree",
+               "comment": "Estimated from azimuth scans; elevation offset = "
+                          "tilt_angle * cos(azimuth - tilt_azimuth)"}
+    )
+    ds["tilt_azimuth"] = xr.DataArray(
+        np.asarray(angle_pair, dtype="float32").reshape(1, 2),
+        dims=["time_t", "tilt_side"],
+        coords={"time_t": ds["tilt_angle"]["time_t"],
+                "tilt_side": ["max_positive_elevation_offset", "max_negative_elevation_offset"]},
+        attrs={"long_name": "azimuth of maximum positive elevation offset (negative TB offset) / maximum negative elevation offset (positive TB offset)",
+               "units": "degree",
+               "comment": "clockwise from north"}
+    )
     tb_tilt_corr = ds["tb"].values + dtbs_mod_all_elevs            # (time, ele, azi, 14) + (ele, azi, 14)
     ds["tb_tilt_corr"] = xr.DataArray(
         tb_tilt_corr,

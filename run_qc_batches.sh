@@ -49,12 +49,14 @@ ARGS_02=()
 ARGS_03=()
 ARGS_04=()          # e.g. (--time-vars comb_flag)
 SUFFIX="_qc"        # must match --suffix of 04 (default there: "_qc")
+# DAYPROC_SUFFIX="_dayproc"   # MWR_..._qc.nc -> MWR_..._qc_dayproc.nc
+ARGS_05=()
 
 # ── Command line ────────────────────────────────────────────────────────────
 DAYS=1
 OUT_DIR="$REPO_DIR/output"
 KEEP_SCANS=0
-OVERWRITE=0
+OVERWRITE=1
 
 usage() { sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
@@ -84,6 +86,7 @@ OUT_DIR="$(mkdir -p "$OUT_DIR" && cd "$OUT_DIR" && pwd)"
 mkdir -p "$TEMP_DIR"
 (( KEEP_SCANS )) && mkdir -p "$OUT_DIR/scans"
 (( OVERWRITE ))  && ARGS_04+=(--overwrite)
+# (( OVERWRITE )) && ARGS_05+=(--overwrite)
 
 # ── Collect input files (paths, quoted patterns or folders) ─────────────────
 FILES=()
@@ -147,16 +150,17 @@ run_batch() {
                 --suffix "$SUFFIX" "${ARGS_04[@]}" )
 }
 
-# Placeholder for per-day processing of the batch outputs
+# Per-day processing of the batch outputs
 process_single_day() {
-    local raw_file="$1"            # original daily input file
-    local qc_file="$2"             # corresponding output of 04 (raw + flags)
-    local day="$3"                 # YYYYMMDD
+    local raw_file="$1"
+    local qc_file="$2"
+    local day="$3"
 
-    echo "    [day $day] placeholder – qc file: $(basename "$qc_file")"
-    # ── put single-day processing here, e.g.:
-    # ( cd "$SRC_DIR" && "$PYTHON" ./05_some_daily_step.py -i "$qc_file" ) || return 1
-    return 0
+    ( cd "$SRC_DIR" &&
+      "$PYTHON" ./05_process_single_day.py -r "$raw_file" -q "$qc_file" "${ARGS_05[@]}" ) || {
+        echo "    [day $day] 05_process_single_day.py FAILED" >&2
+        return 1
+    }
 }
 
 # ── Main loop over chunks ───────────────────────────────────────────────────
