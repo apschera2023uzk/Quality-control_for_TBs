@@ -63,73 +63,113 @@ def parse_arguments():
 # 4th Functions
 ##############################################################################
 
-def clear_dataset(ds_in):
-    
-    n_time = ds_in.sizes["time"]
-    clear_mask = np.ones(n_time, dtype=bool)  # alle True = behalten
+def obstacle_regression(ds, i_elev, tb_var="tb", agg="1D", ta_var=None, exclude=None,
+                        ref_q=50.0, n_iter=2, f_ref_max=0.1, min_n=10, verbose=True):
+    """
+    Estimate the blocked beam fraction per azimuth and channel by linear regression
+    of each azimuth against the unobstructed sky at the same elevation:
 
-    if "liquid_cloud_flag" in ds_in:
-        cf = ds_in["liquid_cloud_flag"].values
-        clear_mask &= (cf == 0)
-    else:
-        print("Info: liquid_cloud_flag nicht im Dataset — kein Cloud-Filter.")
+        TB(azi, t) = a + b * TB_ref(t) [+ c * T_amb(t)],     f_blocked = 1 - b
 
-    if "rainfall_rate" in ds_in:
-        rr = ds_in["rainfall_rate"].values
-        fill = 9.96921e+36
-        rr_clean = np.where(np.abs(rr) >= fill, 0.0, rr)  # FillValue als 0 behandeln
-        clear_mask &= (rr_clean == 0)
-    else:
-        print("Info: rainfall_rate nicht im Dataset — kein Regen-Filter.")
+    Physical basis: a partially blocked beam measures TB = f*T_obs + (1-f)*TB_sky, so the
+    sky variability (clouds, humidity, weather changes) is damped by (1 - f) while the
+    obstacle adds the offset a = f*T_obs. Clouds help: they provide the variance.
 
-    n_clear = np.sum(clear_mask)
-    print(f"Zeitschritte gesamt: {n_time} | nach Filter: {n_clear} "
-          f"({100*n_clear/n_time:.1f}% behalten)")
+    ds        : scan dataset with tb(time, elevation, azimuth, channel) – clear AND cloudy scans
+    i_elev    : index of the elevation
+    agg       : time aggregation before the regression (e.g. "1D", "3h"; None = none).
+                Averages out the spatial cloud heterogeneity between azimuths, which would
+                otherwise bias the slope towards 0 (errors-in-variables) -> f too large.
+    ta_var    : optional ambient temperature variable (time) as 2nd regressor; captures the
+                diurnal temperature cycle of the obstacle itself (c ~ f * emissivity).
+    exclude   : optional boolean array (time) of scans to drop (e.g. rain / wet radome).
+    ref_q     : percentile over azimuth used as sky reference (50 = median; valid while
+                < 50 % of the azimuths are blocked).
+    n_iter    : reference iterations; azimuths with f > f_ref_max are removed from the
+                reference in the next iteration.
+    min_n     : minimum number of (aggregated) time steps per azimuth/channel.
 
-    ds_out = ds_in.isel(time=clear_mask)
-    return ds_out
+    Returns
+    f_blocked : (azimuth, channel) blocked fraction 1 - b (0 = free, 1 = fully blocked)
+    diag      : dict of (azimuth, channel) arrays: b, a, c, r2, n, t_obs (plausibility
+                check: mean obstacle TB, ~250-300 K for a real obstacle), plus ref_std (channel).
+    """
+    da = ds[tb_var].isel(elevation=i_elev)
+    chan_dims = [d for d in da.dims if d not in ("time", "azimuth")]
+    da = da.transpose("time", "azimuth", *chan_dims)
+    ta = ds[ta_var] if ta_var is not None else None
+    if exclude is not None:
+        keep = ~np.asarray(exclude, dtype=bool)
+        da = da.isel(time=keep)
+        ta = ta.isel(time=keep) if ta is not None else None
+    if agg:
+        da = da.resample(time=agg).mean()
+        ta = ta.resample(time=agg).mean() if ta is not None else None
 
-##############################################################################
+    X = da.values.astype("f8")                                  # (time, azi, chan)
+    if X.ndim == 2:
+        X = X[..., None]
+    T = ta.reindex(time=da["time"]).values.astype("f8") if ta is not None else None
+    n_t, n_az, n_ch = X.shape
+    use_ref = np.ones((n_az, n_ch), bool)                        # azimuths allowed in reference
 
-def write1profile2str(t_array, ppmv_array,length_value,\
-        p_array, liquid_array, height_in_km=0., deg_lat=50.,\
-        zenith_angle=0., clear_sky_bool=True):
-    string = ""
-    
-    if clear_sky_bool:
-        liquid_array = np.array([0.]*len(liquid_array))
-    
-    for value in p_array:
-        string+=f"{value:8.4f}\n"
-    for value in t_array:
-        string+=f"{value:6.3f}\n"
-    for value in ppmv_array:
-        string+=f"{value:9.4f}\n"
-    for value in liquid_array:
-        string+=f"{value:12.6E}\n"
-    string+=f"{t_array[-1]:10.4f}{p_array[-1]:10.2f}\n"
-    string+=f"{height_in_km:6.3f}{deg_lat:6.1f}\n"
-    string+=f"{zenith_angle:6.4f}\n"
-        
-    return string
-    
-###############################################################################
+    for it in range(max(n_iter, 1)):
+        # sky reference per time step and channel from the (so far) unobstructed azimuths
+        Xr = np.where(use_ref[None], X, np.nan)
+        with np.errstate(all="ignore"):
+            R = np.nanpercentile(Xr, ref_q, axis=1)              # (time, chan)
 
-def clausius_clapeyron_liq(temp_celsius):
-    # Sättigungsdampfdruck für eine Temperatur in °C
-    # es returned in Pa
-    # https://en.wikipedia.org/wiki/Latent_heat - enthalpiewerte
-    L = 2.5e6
-    esl = 610.78 * np.exp(L / 462 * (1/273.15 - 1/(273.15+temp_celsius)))
-    return esl
+        m = np.isfinite(X) & np.isfinite(R)[:, None, :]
+        if T is not None:
+            m &= np.isfinite(T)[:, None, None]
+        n = m.sum(0).astype(float)                               # (azi, chan)
 
-###############################################################################
+        def cmean(v):                                            # masked mean per cell
+            return np.where(m, v, 0).sum(0) / np.where(n > 0, n, np.nan)
 
-def rh2ppmv(RH=70, abs_T=273.15+15, p=101325):
-    es = clausius_clapeyron_liq(abs_T-273.15)
-    e = es * RH / 100
-    ppmv = 1000000*e / p
-    return ppmv
+        Rb = np.broadcast_to(R[:, None, :], X.shape)
+        xc = np.where(m, X - cmean(X)[None], 0)
+        rc = np.where(m, Rb - cmean(Rb)[None], 0)
+        Sxr, Srr, Sxx = (xc * rc).sum(0), (rc * rc).sum(0), (xc * xc).sum(0)
+
+        if T is None:
+            with np.errstate(all="ignore"):
+                b = Sxr / Srr
+            c = np.full_like(b, np.nan)
+            fit = b * rc
+        else:
+            Tb = np.broadcast_to(T[:, None, None], X.shape)
+            tc = np.where(m, Tb - cmean(Tb)[None], 0)
+            Stt, Srt, Sxt = (tc * tc).sum(0), (rc * tc).sum(0), (xc * tc).sum(0)
+            with np.errstate(all="ignore"):
+                det = Srr * Stt - Srt ** 2
+                b = (Sxr * Stt - Sxt * Srt) / det
+                c = (Sxt * Srr - Sxr * Srt) / det
+            fit = b * rc + c * tc
+
+        with np.errstate(all="ignore"):
+            a = cmean(X) - b * cmean(Rb) - (np.nan_to_num(c) * cmean(Tb) if T is not None else 0)
+            r2 = 1 - ((xc - fit) ** 2).sum(0) / Sxx
+            off = cmean(X) - b * cmean(Rb)          # = f * mean obstacle TB (incl. c*T term)
+        bad = n < min_n
+        for arr in (b, a, c, r2):
+            arr[bad] = np.nan
+        f = 1 - b
+
+        new_ref = ~(f > f_ref_max)                               # NaN stays in the reference
+        if verbose:
+            print(f"  [ele idx {i_elev}] iter {it + 1}: {n_t} time steps"
+                  f"{f' ({agg} means)' if agg else ''}, azimuths with f > {f_ref_max} "
+                  f"(any channel): {int((f > f_ref_max).any(axis=1).sum())} of {n_az}")
+        if it > 0 and np.array_equal(new_ref, use_ref):
+            break
+        use_ref = new_ref
+
+    with np.errstate(all="ignore"):
+        t_obs = np.where(f > 0.05, off / f, np.nan)
+        ref_std = np.nanstd(R, axis=0)
+    diag = {"b": b, "a": a, "c": c, "r2": r2, "n": n, "t_obs": t_obs, "ref_std": ref_std}
+    return f, diag
 
 ##############################################################################
 
@@ -137,44 +177,53 @@ def determine_obstacle_probability(ds, i_elev,
         tbs_mod=np.array([54.83,53.18,46.26,33.72,29.82,25.41,23.36,
                           121.3,166.14,263.94,287.9,291.96,292.31,292.48])):
 
-    # Exclude clouds by combined flag!
-    clear = ~ds["comb_flag"].values          # True where the combined flag is False
+    # Exclude or include clouds - by combined flag:
+    clear = ~ds["comb_flag"].values         
     ds_clear = ds.isel(time=clear)
     print(f"{clear.sum()} of {ds.sizes['time']} time steps kept (comb_flag == False)")
-    # tb = ds_clear["tb"].isel(elevation=i_elev).isel(N_Channels=6).values  
-    # working with ch 1 so far but 6 or 7 could also work (less opaque!)
     tb = ds_clear["tb"].isel(elevation=i_elev).values
+    tb_cloudy = ds["tb"].isel(elevation=i_elev).values
 
-    ########################
-
-    print("elevation:", float(ds_clear["elevation"][i_elev]), "| tb shape:", tb.shape)
     valid = ~np.isnan(tb[..., 4:7]).all(axis=2)        # (time, azimuth): any of ch 5–7 present
     print("time steps with data:", valid.any(axis=1).sum(),
       "| azimuths with data:", valid.any(axis=0).sum(), "of", tb.shape[1])
-
+    if np.isnan(valid).all():
+        print("ERROR: Too few timesteps without clouds. Obstacle can only be detected in clear sky. "
+              "Pick bigger chunks of several days to process!", file=sys.stderr)
+        sys.exit(1)
     # reference minimum is derived as: mean over time 15th percentile over azimuth:
     ref_min46 = np.nanpercentile(np.nanmean(np.nanmean(tb, axis=0)[:,4:7], axis=1), 10.,axis=0)
-    #/home/aki/Quality-control_for_TBs/python_src/./02_find_obstacles.py:242: RuntimeWarning: Mean of empty slice
-    #ref_min46 = np.nanpercentile(np.nanmean(np.nanmean(tb, axis=0)[:,4:7], axis=1), 10.,axis=0)
- 
-    ########################
-
 
     # Averaged over time (azi x chan == 36 x 14 for HATPRO):
     tb_mean = np.nanmean(tb, axis=0)   
-    tb_std  = np.nanstd(tb,  axis=0)
+    tb_std  = np.nanstd(tb_cloudy,  axis=0)
 
     overmin_azi_obs = tb_mean - ref_min46          
     overmin_azi_rfi = tb_mean - np.nanpercentile(np.nanmean(tb, axis=0), 10.,axis=0) # 36 x14 remains
-    # print("RFI refrence: should be 14", np.shape(np.nanpercentile(np.nanmean(tb, axis=0), 10.,axis=0)))
-    azi_stds    = tb_std                                     
+    azi_stds    = tb_std    
+                                 
+    # Regression method: blocked beam fraction per azimuth and channel (36 x 14)
+    f_blocked, reg = obstacle_regression(ds, i_elev, agg=None, min_n=8)
 
-    return overmin_azi_obs, overmin_azi_rfi, azi_stds
+    #################
+    '''
+    da = ds["tb"].isel(elevation=i_elev)
+    print("dims:", da.dims, "| time dtype:", ds["time"].dtype)
+    print("Zeitraum:", ds["time"].values.min(), "–", ds["time"].values.max(), "|", ds.sizes["time"], "Scans")
+    print("Anteil gültiger TB bei dieser Elevation: %.1f %%" % (100 * float(da.notnull().mean())))
+    for agg in [None, "1h", "3h", "1D"]:
+        f, d = obstacle_regression(ds, i_elev, agg=agg, min_n=3, verbose=False)
+        print(f"agg={agg!s:5}: Zeitschritte je Zelle max {int(np.nanmax(d['n']))}, "
+              f"gültige f: {int(np.isfinite(f).sum())} von {f.size}")
+    '''
+    #################
+
+    return overmin_azi_obs, overmin_azi_rfi, azi_stds, f_blocked
 
 ##############################################################################
-'''
-def plot_obstacle_overview(overmin_ele_azi, overmod_ele_azi, std_ele_azi,
-                           obstacle_flag,rfi_flag, azimuth, elevations,
+
+def plot_obstacle_overview(overmin_ele_azi, std_ele_azi,
+                           obstacle_flag, azimuth, elevations,
                            outpath="/home/aki/PhD_plots/", tag=""):
     """
     4-panel colorplot: x=azimuth, y=elevation, color=mean over K-band (Ch 1-7)
@@ -182,81 +231,8 @@ def plot_obstacle_overview(overmin_ele_azi, overmod_ele_azi, std_ele_azi,
     """
     # Mean over K-band channels (index 0-6):
     overmin_2d  = np.nanmean(overmin_ele_azi[:, :, 0:7],  axis=2)  # (elev, azi)
-    overmod_2d  = np.nanmean(overmod_ele_azi[:, :, 0:7],  axis=2)
-    std_2d      = np.nanmean(std_ele_azi[:,    :, 0:7],   axis=2)
-    rfi_flag_2d = np.nanmean(rfi_flag[:,    :, :],   axis=2)
-
-    # Anzahl der Kanäle:
-    n_flag = np.ma.masked_equal(rfi_flag.sum(axis=-1), 0)   # 0 -> transparent
-    n_chan = rfi_flag.shape[-1]
-    # in deiner Liste:
-    
-
-    fig, axes = plt.subplots(2, 3, figsize=(18, 10))
-    fig.suptitle(f"Obstacle detection — all elevations — K-band mean (Ch 1–7)  [{tag}]",
-                 fontsize=14, fontweight="bold")
-
-    plots = [
-        (axes[0, 0], overmin_2d,        "Deviation from min TB mean [K]",   "RdYlGn_r", 0, 100),
-        (axes[0, 1], overmod_2d,        "Deviation from RTTOV model [K]",   "bwr", -80, 80),
-        (axes[1, 0], std_2d,            "Temporal std of TB [K] max: "+str(np.nanmax(std_2d)),            "viridis",   0,    40),
-        (axes[1, 1], obstacle_flag.astype(float), "Obstacle flag (1=obstacle)",    "Reds",      0,    1),
-        (axes[1, 2], n_flag, "RFI: # betroffene Kanäle", plt.get_cmap("viridis_r", n_chan), 0.5, n_chan + 0.5),
-
-    ]
-
-    ######################
-    ax = axes[0, 2]
-    # Anzahl geflaggter Elevationen pro (Azimut, Kanal) -> Form (n_azi, n_chan)
-    n_ele = rfi_flag.shape[0]
-    n_blocked = np.ma.masked_equal(rfi_flag.sum(axis=0), 0)    # 0 -> transparent
-
-    pm = ax.pcolormesh(azimuth, np.arange(14)+1, n_blocked.T,
-                       cmap=plt.get_cmap("plasma", n_ele), vmin=0.5, vmax=n_ele + 0.5,
-                       shading="nearest")
-    ax.set_yticks(np.arange(14))
-    ax.axhline(6.5, color="k", lw=0.8)                         # Trennlinie K-/V-Band
-    ax.set(xlabel="Azimut [°]", ylabel="Frequenz [GHz]", title="RFI: Anzahl geflaggter Elevationen")
-    cb = fig.colorbar(pm, ax=ax, label="# Elevationen")
-    cb.locator = mpl.ticker.MaxNLocator(integer=True)
-    cb.update_ticks()
-    ######################
-
-    for ax, data, title, cmap, vmin, vmax in plots:
-        im = ax.pcolormesh(azimuth, elevations, data,
-                           cmap=cmap, vmin=vmin, vmax=vmax,
-                           shading="auto")
-        plt.colorbar(im, ax=ax)
-        ax.set_title(title, fontsize=12)
-        ax.set_xlabel("Azimuth [°]")
-        ax.set_ylabel("Elevation [°]")
-        ax.set_xticks(np.arange(0, 361, 30))
-        ax.set_yticks(elevations)
-
-    plt.tight_layout()
-    plt.savefig(outpath+f"obstacle_rfi/obstacle_plot_{tag}.png", dpi=200, bbox_inches="tight")
-    plt.close()
-'''
-##############################################################################
-
-def plot_obstacle_overview(overmin_ele_azi, overmod_ele_azi, std_ele_azi,
-                           obstacle_flag,rfi_flag, azimuth, elevations,
-                           outpath="/home/aki/PhD_plots/", tag=""):
-    """
-    4-panel colorplot: x=azimuth, y=elevation, color=mean over K-band (Ch 1-7)
-    One single plot covering all elevations and azimuths.
-    """
-    # Mean over K-band channels (index 0-6):
-    overmin_2d  = np.nanmean(overmin_ele_azi[:, :, 0:7],  axis=2)  # (elev, azi)
-    overmod_2d  = np.nanmean(overmod_ele_azi[:, :, 0:7],  axis=2)
-    std_2d      = np.nanmean(std_ele_azi[:,    :, 0:7],   axis=2)
-    rfi_flag_2d = np.nanmean(rfi_flag[:,    :, :],   axis=2)
-
-    # Anzahl der Kanäle:
-    n_flag = np.ma.masked_equal(rfi_flag.sum(axis=-1), 0)   # 0 -> transparent
-    n_chan = rfi_flag.shape[-1]
-    # in deiner Liste:
-    
+    # overmod_2d  = np.nanmean(overmod_ele_azi[:, :, 0:7],  axis=2)
+    std_2d      = np.nanmean(std_ele_azi[:,    :, 0:7],   axis=2)    
 
     fig, axes = plt.subplots(3, 1, figsize=(18, 10))
     fig.suptitle(f"Obstacle detection — all elevations — K-band mean (Ch 1–7)  [{tag}]",
@@ -296,7 +272,6 @@ if __name__=="__main__":
 
         ds = xr.open_dataset(site_file, mask_and_scale=False)
         overmin_ele_azi = np.full((len(ds["elevation"]), len(ds["azimuth"]),14), np.nan)
-        overmod_ele_azi = np.full((len(ds["elevation"]), len(ds["azimuth"]),14), np.nan)
         std_ele_azi = np.full((len(ds["elevation"]), len(ds["azimuth"]),14), np.nan)
         obstacle_flag = np.full((len(ds["elevation"]), len(ds["azimuth"])), np.nan) 
         rfi_flag = np.full((len(ds["elevation"]), len(ds["azimuth"]),14), np.nan)
@@ -308,52 +283,44 @@ if __name__=="__main__":
             print(i_elev, ele)
 
             # tbs_mod = tbs_mod_cache[ele]
-            overmin_azi_obs, overmin_azi_rfi, azi_stds =\
+            overmin_azi_obs, overmin_azi_rfi, azi_stds, f_blocked =\
                 determine_obstacle_probability(\
                     ds, i_elev) # excluding model: , tbs_mod=tbs_mod
 
             # Save results:
             overmin_ele_azi[i_elev, :,:] = overmin_azi_obs
-            # overmod_ele_azi[i_elev, :, :] = overmod_azi
             std_ele_azi[i_elev, :, :] = azi_stds
 
             obstacle_flag[i_elev, :] = np.where(
                 (np.nanmean(overmin_azi_obs[:,4:7],axis=1) > 5.),
                  1, 0
             )
-            '''
-            # RFI flag:
-            # Should probably keep time dimension...
-            rfi_flag[i_elev, :, :] = np.where(
-                (overmin_azi_rfi <  -15) |
-                (overmin_azi_rfi >  25),
-                # (overmin_azi <  -25) |
-                # (azi_stds >  40), 
-                1, 0
-            )
-            '''
-        ####
+            
+            ####################
+            #obstacle_flag[i_elev, :] = np.where(
+            #    (np.nanmean(azi_stds[:,0:8],axis=1) < 10+40*np.sin(np.deg2rad(ele))), #  100.*np.sin(np.deg2rad(ele))
+            #    1, 0
+            #)
+            # threshold sollte höher sein für höhere Elevation!
+            # *np.sin(np.deg2rad(ele))
+
+            #print("f_blocked: ",f_blocked)
+            #obstacle_flag[i_elev, :] = np.where(
+            #    (np.nanmean(f_blocked[:, 4:7], axis=1) > 0.25), #  100.*np.sin(np.deg2rad(ele))
+            #     1, 0
+            #)
+            #####################
+
+        ########
+        # Save results:
         # 2nd create colorplots of stds; overshots and flag
         plot_obstacle_overview(
-            overmin_ele_azi, overmod_ele_azi, std_ele_azi,
-            obstacle_flag,rfi_flag,\
+            overmin_ele_azi, std_ele_azi,
+            obstacle_flag,\
             azimuth=ds["azimuth"].values,
             elevations=ds["elevation"].values,
             tag=os.path.basename(site_file).split(".")[0]
         )  
-
-        '''
-        ####
-        # Add RFI plots:
-        plot_rfi_overview(
-            overmin_ele_azi, overmod_ele_azi, std_ele_azi,
-            obstacle_flag,rfi_flag,\
-            azimuth=ds["azimuth"].values,
-            elevations=ds["elevation"].values,
-            tag=os.path.basename(site_file).split(".")[0]
-        )       
-        '''
-        ###
         # 3rd Write obstacles flag into input file:
         ds["obs_flag"] = xr.DataArray(
             obstacle_flag,
@@ -365,22 +332,13 @@ if __name__=="__main__":
             attrs={"long_name": "Obstacle flag", "units": "1",
                    "comment": "1=obstacle detected, 0=clean"}
         )
-        '''
-        ds["rfi_flag"] = xr.DataArray(
-            rfi_flag,
-            dims=["elevation", "azimuth", "N_Channels"],
-            coords={
-                "elevation":  ds["elevation"],
-                "azimuth":    ds["azimuth"],
-            },
-            attrs={"long_name": "Radio Frequency Interference flag", "units": "1",
-                   "comment": "1=interference detected, 0=clean"}
-        )
-        '''
         ds.to_netcdf(site_file.replace(".nc", "_obs.nc"))
         ds.close()
+
+        ######
+        # RAM:
         del ds
-        del overmin_ele_azi, overmod_ele_azi, std_ele_azi, obstacle_flag
+        del overmin_ele_azi, std_ele_azi, obstacle_flag
         gc.collect()
 
         #############

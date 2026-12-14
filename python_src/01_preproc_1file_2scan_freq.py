@@ -15,6 +15,9 @@ import matplotlib
 import pandas as pd
 from datetime import datetime
 import re
+from scipy.optimize import curve_fit
+
+T_CMB = 2.73
 
 ##############################################################################
 # 2nd Params:
@@ -46,8 +49,9 @@ def parse_arguments():
         # default=os.path.expanduser("~/PhD_data/scans/joyhat_raw_jun_jul_aug_sep/MWR_1C01_*.nc"),
         # default=os.path.expanduser("~/PhD_data/FESSTVaL_14GB/foghat/l1/*/*/fval_uzk_mwr00_l1_tb*.nc"),
         # default=os.path.expanduser("~/PhD_data/scans/vitII_site_eval/aachen_may26/MWR_1C01_aachen_*.nc"),
-        default=os.path.expanduser("/home/aki/PhD_data/vitII_data/MWR/juelich/sups_joy_mwr00_l1_tb_p00_20260903000015.nc"),
-        # default=os.path.expanduser("/home/aki/PhD_data/vitII_data/MWR/sinthern/MWR_1C01_sinthern_20260729.nc"),
+
+        # default=os.path.expanduser("/home/aki/PhD_data/vitII_data/MWR/juelich/sups_joy_mwr00_l1_tb_p00_20260903000015.nc"),
+        default=os.path.expanduser("/home/aki/PhD_data/vitII_data/MWR/sinthern/MWR_1C01_sinthern_20260729.nc"),
         # default=os.path.expanduser("/home/aki/PhD_data/vitII_data/MWR/sinthern/MWR_1C01_sinthern_20260730.nc"),
 
         #default=os.path.expanduser("~/PhD_data/scans/vitII_site_eval/vettweiss_may26/MWR_1C01_vettweiss_*.nc"),

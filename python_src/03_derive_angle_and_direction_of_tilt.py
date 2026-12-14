@@ -32,6 +32,9 @@ matplotlib.use("Agg")
 #second_col = (first_col + 180) % 360
 #azi_pairs = np.column_stack([first_col, second_col])
 n_sigmas_rfi = 1.3
+# HATPRO channel frequencies [GHz]: 7 K-band (water vapour) + 7 V-band (oxygen)
+HATPRO_FREQS = np.array([22.24, 23.04, 23.84, 25.44, 26.24, 27.84, 31.40,
+                         51.26, 52.28, 53.86, 54.94, 56.66, 57.30, 58.00])
 
 ##############################################################################
 # 3rd Argparse
@@ -66,7 +69,7 @@ def parse_arguments():
 
 ##############################################################################
 # 4th Functions
-##############################################################################
+###############################################################################
 
 def clausius_clapeyron_liq(temp_celsius):
     # Sättigungsdampfdruck für eine Temperatur in °C
@@ -93,20 +96,7 @@ def get_TB_opposite_differences(ds, azi_pairs=None, i_elev=0):
     
     n = len(ds["azimuth"])
     for i, azi in enumerate(ds["azimuth"].values):
-        anti_index = (i + n // 2) % n
-
-        '''
-        print("anti_iundex: ",anti_index)
-        print("n:", n)
-        print("i:", i)  
-        print("Azi:", azi)
-        
-        for i, azi in enumerate(ds["azimuth"].values):
-            if i>35:
-                anti_index = int(i- (len(ds["azimuth"])/2))
-            else:
-                anti_index = int(i+ (len(ds["azimuth"])/2))
-        '''            
+        anti_index = (i + n // 2) % n       
 
         # Calculate TB difference for every pair of opposite angles:
         dtbs[i, :] =  tb_da.values[i,:]- tb_da.values[anti_index,:]        
@@ -180,7 +170,7 @@ def get_rttov_outputs(rttovgb_outfile=\
 ###############################################################################
 
 def calc_TBs4_72_cases(args, angs=None, model="RTTOV-gb"):
-    # Determine prams:
+    # Determine params:
     z, p, d, t, md = atmp.gl_atm(atm=1) # midlatitude summer!
     gkg = ppmv2gkg(md[:, atmp.H2O], atmp.H2O)
     rh = mr2rh(p, t, gkg)[0] / 100      
@@ -239,14 +229,6 @@ def calc_TB_diffs_360deg4tilt(azis,pair,args, ang0=30, tilt=0.5):
     
     # Calculate Tb differences for all angle pairs:
     dtbs_mod = np.full((len(azis), 14), np.nan)
-    '''
-    for i, azi in enumerate(azis):
-        if i>35:
-            anti_index = int(i- (len(azis)/2))
-        else:
-            anti_index = int(i+ (len(azis)/2))    
-
-    '''
     n = len(ds["azimuth"])
     for i, azi in enumerate(ds["azimuth"].values):
         anti_index = (i + n // 2) % n
@@ -377,7 +359,7 @@ def calc_estimated_tilt(azis, dtbs, pair_labels, args, elevation=30,
 
 ##############################################################################
 
-FLAG_VARS = ["comb_flag", "obs_flag", "rfi_flag"]
+FLAG_VARS = ["comb_flag", "obs_flag"]
 
 def clear_dataset(ds0, flag_vars=FLAG_VARS, verbose=True):
     """Return a copy of ds0 where all numeric data variables are set to NaN
@@ -542,11 +524,6 @@ def plot_tilt_comparison(azis, dtbs, dtbs_mod, tilt, angle_pair,\
     print(f"Saved: {save_path}"+short_tag+"_"+str(elevation)+"_corr.png")
 
 ##############################################################################
-
-# HATPRO channel frequencies [GHz]: 7 K-band (water vapour) + 7 V-band (oxygen)
-HATPRO_FREQS = np.array([22.24, 23.04, 23.84, 25.44, 26.24, 27.84, 31.40,
-                         51.26, 52.28, 53.86, 54.94, 56.66, 57.30, 58.00])
- 
  
 def _rms(x):
     """RMS ignoring NaNs; NaN if no valid value."""
@@ -715,7 +692,7 @@ def plot_tilt_comparison_channels(azis, dtbs, dtbs_mod, tilt, angle_pair,
         f"Removed tilt signal: {tilt:.2f}°   |   RMS over all channels reduced from "
         f"{rms_b_all:.2f} K to {rms_a_all:.2f} K ({100 * (1 - rms_a_all / rms_b_all):.0f} %)",
         save_path + short_tag + "_" + str(elevation) + "_channels_corr.png")
- 
+
 ##############################################################################
 # 5th Main code:
 ##############################################################################
@@ -738,8 +715,7 @@ if __name__=="__main__":
     azi_pairs = np.column_stack([first_col, second_col])
     
     ###
-    # Tilt derivation:    
-    # i_elev=0 # 30° at Joyhat viti / 15° at Vettweiss vitII
+    # Tilt derivation:
     for i_elev, ele in enumerate(ds["elevation"].values):
         azis,dtbs, pair_labels = get_TB_opposite_differences(ds, i_elev=i_elev,\
             azi_pairs=azi_pairs)
@@ -803,9 +779,7 @@ if __name__=="__main__":
         coords=ds["tb"].coords,
         attrs={"long_name": "tilt correction", "units": "K",
                "comment": "Add this mask from TBs to receive tilt corrected values"}
-    )
-    # Remember: That TBs in l1 are not on this grid - you have to apply the correction to
-    # tb (time x freq) and elevation (time) later!    
+    )  
 
     site_file = args.infile
     ds.to_netcdf(site_file.replace("_obs.nc", "_tiltcorr.nc"))
@@ -817,7 +791,6 @@ if __name__=="__main__":
     # Tilt timeseries!!!
     # 3. get another profile from a radiosonde instead of pure clim! => or mean profile of these TBs...
     # Understand current algorithm to find tilt :D
-
 
 
 
