@@ -33,6 +33,7 @@ for (( n = N_MAX; n >= 1; n-- )); do
 
     mkdir -p "$DESKTOP/out$nn"
     cp -r "$OUT_DIR"/* "$DESKTOP/out$nn"/ 2>/dev/null
+    cp /home/aki/PhD_plots/tilts/02_tilts_QCgit/Teste_Maske.png "$DESKTOP/out$nn"/
     rm -f "$OUT_DIR"/*vettweiss*
 
     if (( status != 0 )); then

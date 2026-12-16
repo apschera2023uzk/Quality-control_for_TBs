@@ -53,7 +53,7 @@ SUFFIX="_qc"        # must match --suffix of 04 (default there: "_qc")
 ARGS_05=()
 
 # ── Command line ────────────────────────────────────────────────────────────
-DAYS=1
+DAYS=10
 OUT_DIR="$REPO_DIR/output"
 KEEP_SCANS=0
 OVERWRITE=1
@@ -85,7 +85,7 @@ fi
 OUT_DIR="$(mkdir -p "$OUT_DIR" && cd "$OUT_DIR" && pwd)"
 mkdir -p "$TEMP_DIR"
 (( KEEP_SCANS )) && mkdir -p "$OUT_DIR/scans"
-(( OVERWRITE ))  && ARGS_04+=(--overwrite)
+# (( OVERWRITE ))  && ARGS_04+=(--overwrite)
 # (( OVERWRITE )) && ARGS_05+=(--overwrite)
 
 # ── Collect input files (paths, quoted patterns or folders) ─────────────────

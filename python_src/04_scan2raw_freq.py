@@ -84,8 +84,8 @@ def parse_arguments():
     p.add_argument("--format", default="same",
                    choices=["same", "NETCDF4", "NETCDF4_CLASSIC", "NETCDF3_64BIT", "NETCDF3_CLASSIC"],
                    help="NetCDF format of the output (default: same as the input file).")
-    p.add_argument("--overwrite", action="store_true",
-                   help="Allow overwriting existing output files (inputs are never overwritten).")
+    p.add_argument("--no-obs-below", dest="obs_below", action="store_false",
+                   help="Do not extend obstacle flags to lower elevations at the same azimuth.")
     args = p.parse_args()
     if isinstance(args.raw, str):
         args.raw = [args.raw]
@@ -133,6 +133,31 @@ def nearest_on_grid(values, grid, circular=False):
     k = np.argmin(dist, axis=1)
     return k, dist[np.arange(len(values)), k]
 
+def obs_top_at(azi, grid_azi, grid_top, mode="max", azi_tol=2.5):
+    """
+    Highest blocked elevation at arbitrary azimuths from the scan grid (NaN = free).
+    Between two grid azimuths: 'max' = higher of both neighbours (conservative),
+    'linear' = linear in azimuth (free neighbour counts as 0°). Within azi_tol of a
+    grid azimuth only that grid azimuth is used. Works across 0°/360°.
+    """
+    g = np.asarray(grid_azi, float) % 360
+    order = np.argsort(g)
+    g, t = g[order], np.asarray(grid_top, float)[order]
+    a = np.asarray(azi, float) % 360
+    j = np.searchsorted(g, a) % len(g)                  # upper neighbour (circular)
+    i = (j - 1) % len(g)                                # lower neighbour
+    d_lo, d_hi = (a - g[i]) % 360, (g[j] - a) % 360
+    t_lo, t_hi = t[i], t[j]
+    if mode == "max":
+        top = np.fmax(t_lo, t_hi)                       # NaN (free) is ignored
+    else:
+        span = d_lo + d_hi
+        w_hi = np.where(span > 0, d_lo / span, 1.0)
+        top = (1 - w_hi) * np.nan_to_num(t_lo, nan=0.0) + w_hi * np.nan_to_num(t_hi, nan=0.0)
+        top[np.isnan(t_lo) & np.isnan(t_hi)] = np.nan
+    near = np.minimum(d_lo, d_hi) <= azi_tol
+    return np.where(near, np.where(d_lo <= d_hi, t_lo, t_hi), top)
+
 
 def input_format(path):
     try:
@@ -177,33 +202,32 @@ def load_scan_info(path, tilt_sign=None, copy_vars=()):
                 obs = obs.any(extra)
             info["obs"] = obs.transpose("elevation", "azimuth").values.astype(np.int8)
 
-        # tilt correction on (elevation, azimuth, channel), NaN -> 0
-        info["tc"], info["tilt_sign"] = None, None
-        if "tilt_corr" in ds:
-            tc = ds["tilt_corr"].transpose("elevation", "azimuth", ...).values.astype("float32")
-            if tc.ndim != 3:
-                raise ValueError(f"tilt_corr must have dims (elevation, azimuth, channel), got {ds['tilt_corr'].dims}")
-            info["tc_available"] = np.isfinite(tc).any(axis=-1)
-            info["tc"] = np.nan_to_num(tc, nan=0.0)
-            info["tc_attrs"] = dict(ds["tilt_corr"].attrs)
+            # highest flagged scan elevation per azimuth -> everything below is blocked as well
+            obs_b = info["obs"].astype(bool)                                  # (n_ele, n_azi)
+            ele_grid = info["ele"][:, None]
+            info["obs_top"] = np.where(obs_b.any(axis=0),
+                                       np.max(np.where(obs_b, ele_grid, -np.inf), axis=0),
+                                       np.nan)                                # (n_azi,), NaN = no obstacle
+            n_az = int(np.isfinite(info["obs_top"]).sum())
+            print(f"  obstacles at {n_az} of {len(info['azi'])} azimuths; flagged downwards "
+                  f"from the highest blocked elevation per azimuth")
 
-            if tilt_sign is None and "tb_tilt_corr" in ds and "tb" in ds:
-                d = (ds["tb_tilt_corr"] - ds["tb"])
-                if "time" in d.dims:
-                    d = d.median("time", skipna=True)
-                d = d.transpose("elevation", "azimuth", ...).values
-                m = np.isfinite(d) & np.isfinite(tc) & (np.abs(tc) > 1e-6)
-                if m.any():
-                    plus = np.nanmedian(np.abs(d[m] - tc[m]))
-                    minus = np.nanmedian(np.abs(d[m] + tc[m]))
-                    tilt_sign = 1.0 if plus <= minus else -1.0
-                    print(f"  tilt sign derived from scan file: tb = tb_original "
-                          f"{'+' if tilt_sign > 0 else '-'} tilt_correction")
-            if tilt_sign is None:
-                tilt_sign = 1.0
-                print("  WARNING: tilt sign could not be derived from the scan file – assuming "
-                      "tb = tb_original + tilt_correction (set --tilt-sign to be explicit).")
-            info["tilt_sign"] = float(tilt_sign)
+        #################################
+        # tilt correction table from 03: tilt_corr(corr_elevation, azimuth, N_Channels), add to tb
+        info["tc"] = None
+        if "tilt_corr" in ds and "corr_elevation" in ds["tilt_corr"].dims:
+            m = ds["tilt_corr"].transpose("corr_elevation", "azimuth", ...)
+            order = np.argsort(m["azimuth"].values % 360)                  # sorted for np.interp
+            info["tc"] = m.values.astype(float)[:, order, :]               # (n_corr_ele, n_azi, n_chan)
+            info["tc_ele"] = m["corr_elevation"].values.astype(float)
+            info["tc_azi"] = (m["azimuth"].values % 360)[order].astype(float)
+            n_bad = int((~np.isfinite(info["tc"]).all(axis=2)).sum())
+            tilt_txt = (f"{float(ds['tilt_angle'].values.ravel()[0]):.3f}°" if "tilt_angle" in ds else "?")
+            print(f"  tilt_corr: tilt {tilt_txt}, elevations {info['tc_ele'].tolist()} x "
+                  f"{len(info['tc_azi'])} azimuths, max |corr| {np.nanmax(np.abs(info['tc'])):.2f} K"
+                  + (f" ({n_bad} cells NaN -> 0)" if n_bad else ""))
+        else:
+            print("  WARNING: tilt_corr(corr_elevation, azimuth, ...) missing – no tilt correction.")
 
         # variables copied unchanged (tilt_angle, tilt_azimuth, ...)
         info["copy"] = {}
@@ -220,6 +244,8 @@ def load_scan_info(path, tilt_sign=None, copy_vars=()):
 
     if info["obs"] is None and info["tc"] is None:
         raise KeyError(f"'{path}' contains neither 'obs_flag' nor 'tilt_corr'.")
+    #if info["obs"] is None and info["tc"] is None:
+    #    raise KeyError(f"'{path}' contains neither 'obs_flag' nor the tilt model.")
     return info
 
 
@@ -232,9 +258,11 @@ def process_file(path, info, args):
     out_path = os.path.join(args.outdir, f"{base}{args.suffix}{ext}")
     if os.path.abspath(out_path) == os.path.abspath(path):
         raise ValueError("Output would overwrite the input file. Use another --outdir or a non-empty --suffix.")
-    if os.path.exists(out_path) and not args.overwrite:
-        print(f"  skip (exists, use --overwrite): {out_path}")
-        return None
+    ####################
+    # remove --overwrite
+    #if os.path.exists(out_path) and not args.overwrite:
+    #    print(f"  skip (exists, use --overwrite): {out_path}")
+    #    return None
 
     with xr.open_dataset(path) as ds_in:
         ds = ds_in.load()
@@ -271,57 +299,73 @@ def process_file(path, info, args):
     encoding = {}
     stats = {"off-zenith": int((~zenith & np.isfinite(ele)).sum()), "matched": int(match.sum())}
 
+    #########################################
     # ── obstacle flag ─────────────────────────────────────────────────────────
     if info["obs"] is not None:
         obs = np.zeros(n_t, dtype=np.int8)
-        obs[match] = info["obs"][ke[match], ka[match]]
+        obs[match] = info["obs"][ke[match], ka[match]]                      # cells of the scan grid
+
+        # extend downwards AND between azimuths: elevation <= blocked height at this azimuth
+        n_cell = int(obs.sum())
+        if args.obs_below:
+            top = obs_top_at(azi, info["azi"], info["obs_top"],
+                             mode="max", azi_tol=args.azi_tol)    # per sample, NaN = free
+            below = (~zenith) & np.isfinite(ele) & np.isfinite(top) & (ele <= top + args.ele_tol)
+            obs[below] = 1
+        stats["obstacle_below"] = int(obs.sum()) - n_cell
+
         ds["obstacle_flag"] = xr.DataArray(obs, dims=("time",), attrs={
             "long_name": "obstacle flag from azimuth-scan analysis",
             "units": "1",
             "flag_values": np.array([0, 1], dtype=np.int8),
             "flag_meanings": "no_obstacle_or_unknown obstacle",
-            "comment": "Assigned by pointing angle (nearest elevation/azimuth of the scan grid within "
-                       f"{args.ele_tol} deg / {args.azi_tol} deg). 0 also for zenith samples and for "
-                       "angles not covered by the scan grid.",
+            "comment": "Assigned by pointing angle. Per azimuth, all elevations up to the highest blocked "
+                       "scan elevation are flagged; between scan azimuths the blocked height is taken from "
+                       f"the neighbouring scan azimuths max. 0 for zenith samples.",
             "source_file": os.path.basename(args.scan),
         })
         encoding["obstacle_flag"] = {**comp, "_FillValue": None}
         stats["obstacle"] = int(obs.sum())
 
-    # ── tilt correction, applied in place to tb ──────────────────────────────
+    # ── tilt correction from the table of 03: nearest elevation, periodic linear in azimuth ──
     if info["tc"] is not None:
-        tc = info["tc"]
-        if tc.shape[-1] != n_ch:
-            raise ValueError(f"tilt_corr has {tc.shape[-1]} channels, the raw file has {n_ch}.")
+        tc, tc_ele, tc_azi = info["tc"], info["tc_ele"], info["tc_azi"]
+        if tc.shape[2] != n_ch:
+            raise ValueError(f"tilt_corr has {tc.shape[2]} channels, the raw file has {n_ch}.")
+        k_e, d_e = nearest_on_grid(ele, tc_ele)                 # nearest elevation of the table
+        ok = (~zenith) & (d_e <= args.ele_tol) & np.isfinite(azi)
+
         corr = np.zeros((n_t, n_ch), dtype=np.float32)
-        corr[match] = tc[ke[match], ka[match], :]
-        sign = info["tilt_sign"]
-        sgn = "+" if sign > 0 else "-"
+        for k in np.unique(k_e[ok]):
+            idx = ok & (k_e == k)
+            a_k = azi[idx] % 360
+            for c in range(n_ch):
+                corr[idx, c] = np.interp(a_k, tc_azi, tc[k, :, c], period=360.0)
+        corr = np.nan_to_num(corr, nan=0.0)
 
         tb_da = ds["tb"]
-        tb_dims = tb_da.dims
         tb = tb_da.transpose("time", chan_dim).values
-        tb_new = (tb + sign * corr).astype(tb.dtype, copy=False)
+        tb_new = (tb + corr).astype(tb.dtype, copy=False)
         attrs = dict(tb_da.attrs)
         attrs["tilt_corrected"] = "yes"
         attrs["comment"] = ((attrs["comment"] + " ") if attrs.get("comment") else "") + \
-            f"Tilt-corrected: tb = tb_original {sgn} tilt_correction ({SCRIPT})."
+            f"Tilt-corrected: tb = tb_original + tilt_correction ({SCRIPT})."
         ds["tb"] = tb_da.copy(data=xr.DataArray(tb_new, dims=("time", chan_dim))
-                              .transpose(*tb_dims).values)
+                              .transpose(*tb_da.dims).values)
         ds["tb"].attrs = attrs
 
         ds["tilt_correction"] = xr.DataArray(corr, dims=("time", chan_dim), attrs={
             "long_name": "tilt correction applied to tb",
             "units": "K",
-            "comment": f"tb = tb_original {sgn} tilt_correction, i.e. tb_original = tb "
-                       f"{'-' if sign > 0 else '+'} tilt_correction. Assigned by pointing angle "
-                       f"(nearest elevation/azimuth of the scan grid within {args.ele_tol} deg / "
-                       f"{args.azi_tol} deg). 0 for zenith samples and for angles without a correction.",
+            "comment": "tb = tb_original + tilt_correction; tilt_correction = tilt_corr(ele, azi) of the scan "
+                       "file (-0.5 * RTTOV-gb opposite difference for the derived tilt), nearest table "
+                       f"elevation within {args.ele_tol} deg, linear in azimuth. "
+                       "0 for zenith samples and elevations not in the table.",
             "source_file": os.path.basename(args.scan),
         })
         encoding["tilt_correction"] = {**comp, "_FillValue": None}
-        nz = np.abs(corr).max(axis=1) > 0
-        stats["corrected"] = int(nz.sum())
+        stats["corrected"] = int((np.abs(corr).max(axis=1) > 0).sum())
+        stats["not_corrected_off_zenith"] = int(((~zenith) & np.isfinite(ele) & ~ok).sum())
         stats["max_abs_corr"] = float(np.abs(corr).max()) if n_t else 0.0
 
     # ── copied scan variables (tilt_angle, tilt_azimuth) ─────────────────────
@@ -352,11 +396,14 @@ def process_file(path, info, args):
            f"{stats['matched']:,} on scan grid")
     if "obstacle" in stats:
         msg += f", obstacle {stats['obstacle']:,}"
+    if stats.get("obstacle_below"):
+        msg += f" (+{stats['obstacle_below']:,} below blocked elevations)"
     if "corrected" in stats:
         msg += f", tilt-corrected {stats['corrected']:,} (max |corr| {stats['max_abs_corr']:.2f} K)"
+    if stats.get("not_corrected_off_zenith"):
+        msg += f", {stats['not_corrected_off_zenith']:,} off-zenith not in tilt_corr elevations"
     print(msg + f"  [{fmt}] -> {out_path}")
     return out_path
-
 
 ##############################################################################
 # Main
@@ -375,13 +422,6 @@ def main():
         print(f"  obs_flag: {int(info['obs'].sum())} of {info['obs'].size} grid cells flagged")
     else:
         print("  obs_flag: not in scan file")
-    if info["tc"] is not None:
-        print(f"  tilt_corr: available for {int(info['tc_available'].sum())} of "
-              f"{info['tc_available'].size} grid cells")
-    else:
-        print("  tilt_corr: not in scan file")
-    print(f"  copied variables: {list(info['copy']) or '–'}")
-    print(f"Raw files: {len(files)}  ->  {os.path.abspath(args.outdir)}")
 
     written, failed = [], []
     for f in files:
