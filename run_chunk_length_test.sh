@@ -18,7 +18,7 @@ TEST_FILES="/home/aki/PhD_data/vitII_data/MWR/vettweiss/MWR_1C01_vettweiss_20260
 ALL_FILES="/home/aki/PhD_data/vitII_data/MWR/vettweiss/MWR_1C01_vettweiss_20260*.nc"
 DESKTOP="$HOME/Desktop"
 N_MAX=14
-FINAL_N=""            # empty = smallest successful n from the test; or a fixed number, e.g. 5
+FINAL_N="10"            # empty = smallest successful n from the test; or a fixed number, e.g. 5
 
 cd "$REPO_DIR" || exit 1
 

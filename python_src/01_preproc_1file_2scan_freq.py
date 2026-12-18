@@ -112,7 +112,7 @@ def _detect_flag_variable(ds):
         return "flag", "HDCP2/RPG"
     raise KeyError("No quality flag variable ('quality_flag' or 'flag') found in the dataset.")
 
-def exclude_flagged(ds, mode=FLAG_MODE, drop=False, nan_flag_is_bad=True, verbose=True):
+def exclude_flagged(ds, mode=FLAG_MODE, drop=False, nan_flag_is_bad=True):
     """
     Exclude flagged time steps from an MWR dataset (ACTRIS/E-PROFILE 'quality_flag' or HDCP2 'flag').
 
@@ -135,9 +135,10 @@ def exclude_flagged(ds, mode=FLAG_MODE, drop=False, nan_flag_is_bad=True, verbos
     if fill_is_zero:
         n_fill = int(da.isnull().sum())
         da = da.fillna(0)
+        '''
         if verbose:
             print(f"[{fmt}] '{var}': _FillValue = 0 (= not flagged) -> {n_fill:,} NaN set back to 0")
-
+        '''
     if bool(da.isnull().all()):
         raise ValueError(f"Flag variable '{var}' contains only NaN – data quality cannot be checked.")
 
@@ -164,6 +165,7 @@ def exclude_flagged(ds, mode=FLAG_MODE, drop=False, nan_flag_is_bad=True, verbos
     other_dims = [d for d in bad.dims if d != "time"]          # e.g. 'frequency' in ACTRIS files
     bad_t = bad.any(other_dims) if other_dims else bad
 
+    '''
     if verbose:
         print(f"[{fmt}] '{var}', mode={mode!r}: excluding {int(bad_t.sum()):,} of "
               f"{bad_t.sizes['time']:,} time steps ({100 * float(bad_t.mean()):.1f} %)")
@@ -176,7 +178,7 @@ def exclude_flagged(ds, mode=FLAG_MODE, drop=False, nan_flag_is_bad=True, verbos
         if n_nan:
             print(f"    {'missing flag (NaN)':42s} {100 * n_nan / bad_t.sizes['time']:6.2f} %"
                   f"{'  -> excluded' if nan_flag_is_bad else '  -> kept'}")
-
+    '''
     if drop:
         return ds.isel(time=~bad_t.values), bad_t
 
@@ -186,69 +188,13 @@ def exclude_flagged(ds, mode=FLAG_MODE, drop=False, nan_flag_is_bad=True, verbos
         if "time" in out[v].dims and v not in skip and np.issubdtype(out[v].dtype, np.number):
             out[v] = out[v].where(~bad_t)
     return out, bad_t
-'''
-def exclude_flagged(ds, mode=FLAG_MODE, drop=False, nan_flag_is_bad=True, verbose=True):
-    """
-    Exclude flagged time steps from an MWR dataset.
 
-    mode            : "strict" (any flag != 0), "rain" (rain flag only) or a list of flag names
-    drop            : True -> remove flagged time steps; False -> set them to NaN (time axis kept)
-    nan_flag_is_bad : treat time steps with a missing (NaN) flag as bad
-    Returns (cleaned dataset, boolean mask of excluded time steps).
-    """
-    var, fmt = _detect_flag_variable(ds)
-    da = ds[var]
-    if bool(da.isnull().all()):
-        raise ValueError(f"Flag variable '{var}' contains only NaN – data quality cannot be checked.")
-
-    defs = _flag_definitions(da)
-    rain_names = [n for n in defs if "rain" in n.lower()]
-    if not rain_names:
-        raise ValueError(f"No rain flag defined in '{var}'. Available flags: {list(defs)}")
-
-    qf = da.fillna(0).astype("int64")          # bitwise operations need integers
-    if mode == "strict":
-        bad = qf != 0                          # also catches undocumented bits
-    else:
-        names = rain_names if mode == "rain" else list(mode)
-        unknown = set(names) - set(defs)
-        if unknown:
-            raise ValueError(f"Unknown flag names {sorted(unknown)}. Available: {list(defs)}")
-        bits = 0
-        for n in names:
-            bits |= int(defs[n])
-        bad = (qf & bits) != 0
-    if nan_flag_is_bad:
-        bad = bad | da.isnull()
-
-    other_dims = [d for d in bad.dims if d != "time"]          # e.g. 'frequency' in ACTRIS files
-    bad_t = bad.any(other_dims) if other_dims else bad
-
-    if verbose:
-        print(f"[{fmt}] '{var}', mode={mode!r}: excluding {int(bad_t.sum()):,} of "
-              f"{bad_t.sizes['time']:,} time steps ({100 * float(bad_t.mean()):.1f} %)")
-        for name, m in defs.items():
-            hit = (qf & int(m)) != 0
-            hit = hit.any(other_dims) if other_dims else hit
-            mark = "  <- rain" if name in rain_names else ""
-            print(f"    {name:42s} {100 * float(hit.mean()):6.2f} %{mark}")
-
-    if drop:
-        return ds.isel(time=~bad_t.values), bad_t
-
-    out = ds.copy()
-    skip = {var, f"{var}_status", "time_bnds"}
-    for v in out.data_vars:
-        if "time" in out[v].dims and v not in skip and np.issubdtype(out[v].dtype, np.number):
-            out[v] = out[v].where(~bad_t)
-    return out, bad_t
-'''
 ##############################################################################
 
 def determine_scan_slices(ds_in, ele_var="ele", azi_var="azi",
                           max_elev_azi_diff=max_elev_azi_diff, max_ele=87,
                           min_azi_points=30, ele_tol=0.15, azi_tol=1.0,
-                          max_gap=None, verbose=True):
+                          max_gap=None):
     """
     Split time series into azimuth scans (constant elevation, >= min_azi_points
     distinct azimuths) and BL scans (constant azimuth, varying elevation < max_ele).
@@ -288,9 +234,10 @@ def determine_scan_slices(ds_in, ele_var="ele", azi_var="azi",
     segments = np.split(idx, np.flatnonzero(brk)[1:])
     BL_time_indices_list_list = [seg.tolist() for seg in segments if bl[seg[0]]]
 
+    '''
     if verbose:
         eles = [round(float(np.nanmedian(ele[s])), 1) for s in time_indices_list_list]
-
+    '''
     return time_indices_list_list, BL_time_indices_list_list
 
 ###############################################################################
@@ -1085,9 +1032,8 @@ def drop_allnan_time(ds, tb_var="tb"):
 ###############################################################################
 
 def derive_azimuth_coords(azimuths):
-
-    print(np.unique(azimuths))
-    print("sorted unique: ", np.sort(np.unique(azimuths)))
+    # print(np.unique(azimuths))
+    # print("sorted unique: ", np.sort(np.unique(azimuths)))
     return np.sort(np.unique(azimuths))
 
 ##############################################################################
@@ -1104,12 +1050,7 @@ if __name__ == "__main__":
     for i, file in enumerate(files):
         print(f"Read file {i} of {n}")
         ds = xr.open_dataset(file)
-        ##################
-        #ds_clean, excluded = exclude_flagged(ds)                                   # streng: alles mit Flag /= 0
-        #ds_clean, excluded = exclude_flagged(ds, mode="rain")                      # nur Regen
-        #ds_clean, excluded = exclude_flagged(ds, mode=["rain_detected", "sun_moon_in_beam"])
-        ds_clean, excluded = exclude_flagged(ds, drop=True)                        # Zeitschritte ganz entfernen
-        ##################
+        ds_clean, excluded = exclude_flagged(ds, drop=True)                
         ds_resamp, ds_bl = resample_mwr_ds_on_scan_freq(ds_clean)
 
         # ── Azimuth scan dataset ──────────────────────────────────────────────

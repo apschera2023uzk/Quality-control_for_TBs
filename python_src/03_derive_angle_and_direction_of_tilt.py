@@ -239,7 +239,7 @@ def calc_TB_diffs_360deg4tilt(azis,pair,args, ang0=30, tilt=0.5):
 def calc_estimated_tilt(azis, dtbs, pair_labels, args, elevation=30,
                         azi_pairs=None, delta=0.1, chan_weights=None,
                         k_clip=3.0, max_drop_frac=0.2, n_iter=5,
-                        tilt_max=3.0, refine=True, verbose=True):
+                        tilt_max=3.0, refine=True):
     """
     Estimate instrument tilt from an azimuth scan.
 
@@ -278,10 +278,6 @@ def calc_estimated_tilt(azis, dtbs, pair_labels, args, elevation=30,
         else:
             max_gap, cond = 180.0, 0.0
         flag = "  <- WARNING: uneven coverage" if (cond < 0.2 or max_gap > 60) else ""
-        #if verbose:
-        #    print(f"*** {tag}valid angle pairs: {n_ok} of {half} ({100 * n_ok / half:.0f} %), "
-        #          f"largest gap between pair axes: {max_gap:.0f}°, "
-        #          f"coverage ratio: {cond:.2f} (1 = even){flag}")
         return n_ok, max_gap, cond
 
     def label(i):
@@ -337,9 +333,11 @@ def calc_estimated_tilt(azis, dtbs, pair_labels, args, elevation=30,
             new_keep = np.zeros(n_azi, bool)
             new_keep[np.argsort(np.where(valid, r_azi, np.inf))[:n_min]] = True
 
+        '''
         if verbose:
             print(f"*** iter {it}: pair={label(i_best)}, tilt(lin)={taus[i_best]:.3f}°, "
                   f"dropped azimuths: {azis_arr[~new_keep & valid]}")
+        '''
         if np.array_equal(new_keep, keep):
             break
         keep = new_keep
@@ -364,25 +362,28 @@ def calc_estimated_tilt(azis, dtbs, pair_labels, args, elevation=30,
             res = minimize_scalar(lambda t: cost_full(azi_pairs[i], t),
                                   bounds=(lo, hi), method="bounded",
                                   options={"xatol": 1e-3})
+            '''
             if verbose:
                 print(f"    refine pair={label(i)}: tilt={res.x:.3f}°, cost={res.fun:.4g}")
+            '''
             if res.fun < best_cost:
                 best_cost, tilt, i_pair = res.fun, res.x, i
 
     angle_pair = azi_pairs[i_pair]
     dtbs_mod = model(angle_pair, tilt)
 
+    '''
     if verbose:
         print(f"*** Final: tilt={tilt:.3f}°, pair={label(i_pair)}, "
               f"used {keep.sum()}/{n_azi} azimuths")
-
+    '''
     return tilt, angle_pair, dtbs_mod, n_ok, max_gap, cond
 
 ##############################################################################
 
 FLAG_VARS = ["comb_flag", "obs_flag"]
 
-def clear_dataset(ds0, flag_vars=FLAG_VARS, verbose=True):
+def clear_dataset(ds0, flag_vars=FLAG_VARS):
     """Return a copy of ds0 where all numeric data variables are set to NaN
     wherever any flag in `flag_vars` is active (flag != 0).
     A flag is applied to a variable only if all flag dims are contained in the variable's dims."""
@@ -413,10 +414,11 @@ def clear_dataset(ds0, flag_vars=FLAG_VARS, verbose=True):
             continue
 
         ds[var] = da.where(~mask).transpose(*da.dims)
+        '''
         if verbose:
             frac = float(mask.broadcast_like(da).mean())
             print(f"  [clear_dataset] {var:20s} {100 * frac:5.1f} % set to NaN")
-
+        '''
     for f in set(bad_masks) - used:
         print(f"  [clear_dataset] WARNING: '{f}' {bad_masks[f].dims} matched no variable "
               f"- check dimension names!")
@@ -728,7 +730,6 @@ def derive_single_tilt(tilts, angle_pairs, ns_pairs, max_gaps, conds, azi_pairs)
 
     for i in range(len(tilts)):
         if conds[i]<0.5 or ns_pairs[i]<len(azi_pairs)/4 or max_gaps[i]>70:
-            # print("Skipped tilt at Index: ", i)
             continue
         else: 
             tiltsum+=tilts[i]*ns_pairs[i]
@@ -740,108 +741,8 @@ def derive_single_tilt(tilts, angle_pairs, ns_pairs, max_gaps, conds, azi_pairs)
         tilt = tiltsum / div
         angle_pair = [ pairsum1 / div, pairsum2 / div]
 
-    #########################
-    print("tilts: ", tilts)
-    print("Retrieved tilt", tilt)
-    print("angle_pairs: ", angle_pairs)
-    print("Retrieved pair: ", angle_pair)
-    
-    #print("angle_pairs: ", angle_pairs)
-    #print("ns_pairs: ", ns_pairs)
-    #print("max_gaps: ", max_gaps)
-    #print("conds: ", conds)
-    #print("azi_pairs: ", azi_pairs)
-    #print("len(azi_pairs)", len(azi_pairs))
-
-    #tilts:  [np.float64(0.1284027560906164), np.float64(0.16511219604666216), np.float64(0.24544167062684522), np.float64(0.3960144544988104)]
-    #angle_pairs:  [array([145., 325.]), array([145., 325.]), array([ 95., 275.]), array([ 85., 265.])]
-    #ns_pairs:  [16, 12, 1, 1]
-    #max_gaps:  [20.0, 50.0, 180.0, 180.0]
-    #conds:  [np.float64(0.9180006431417418), np.float64(0.5495279724916105), 0.0, 0.0]
-
-    ###############
-
     return tilt, angle_pair
-'''
-###############################################################################
-# Tilt result + RTTOV-gb model curve TB(elevation) for the per-sample correction in 04
-###############################################################################
 
-def make_elevation_grid(ele_min=4.0, ele_max=90.0):
-    """Fine elevation grid: dense at low elevations, where TB changes fast."""
-    return np.unique(np.round(np.r_[np.arange(ele_min, 10.0, 0.05),
-                                    np.arange(max(10.0, ele_min), 30.0, 0.1),
-                                    np.arange(max(30.0, ele_min), ele_max + 1e-3, 0.5)], 3))
-
-def calc_tb_elevation_curve(args, ele_min=4.0, chunk=36, min_valid=10, verbose=True):
-    """
-    Clear-sky TB(elevation) with RTTOV-gb on a fine grid, run in small chunks
-    (large runs returned incomplete output). Returns (ele_fine, tbs_fine[n_ele, 14]).
-    """
-    ele_fine = make_elevation_grid(ele_min)
-    tbs_list = []
-    for i in range(0, len(ele_fine), chunk):
-        angs = ele_fine[i:i + chunk]
-        t = calc_TBs4_72_cases(args, angs=angs)
-        bad = ~np.isfinite(t).all(axis=1)
-        if bad.any():
-            print(f"  WARNING RTTOV-gb: {bad.sum()} of {len(t)} profiles missing at elevations {angs[bad]}")
-        tbs_list.append(t)
-    tbs_fine = np.vstack(tbs_list)
-
-    good = np.isfinite(tbs_fine).all(axis=1)
-    if verbose:
-        print(f"  RTTOV-gb model curve: {good.sum()} of {len(ele_fine)} elevations valid "
-              f"({ele_fine.min():g}–{ele_fine.max():g}°, {int(np.ceil(len(ele_fine) / chunk))} runs)")
-    if good.sum() < min_valid:
-        raise RuntimeError(f"RTTOV-gb model curve: only {good.sum()} valid elevations – check RTTOV output.")
-    return ele_fine, tbs_fine
-
-
-def add_tilt_to_dataset(ds, tilt, angle_pair, ele_fine, tbs_fine):
-    """Write tilt_angle, tilt_azimuth (time_t) and the model curve tb_model_ele into ds."""
-    time_t0 = ds["time"].mean().values
-    ds["tilt_angle"] = xr.DataArray(
-        np.array([tilt], dtype="float32"),
-        dims=["time_t"],
-        coords={"time_t": np.array([time_t0], dtype="datetime64[ns]")},
-        attrs={"long_name": "instrument tilt angle (magnitude of elevation offset)",
-               "units": "degree",
-               "comment": "Weighted vector mean over the azimuth-scan elevations; "
-                          "elevation offset = tilt_angle * cos(azimuth - tilt_azimuth)"})
-    ds["time_t"].attrs = {"long_name": "mean time of all scans used for the tilt estimate"}
-    ds["tilt_azimuth"] = xr.DataArray(
-        np.asarray(angle_pair, dtype="float32").reshape(1, 2),
-        dims=["time_t", "tilt_side"],
-        coords={"time_t": ds["time_t"],
-                "tilt_side": ["max_positive_elevation_offset", "max_negative_elevation_offset"]},
-        attrs={"long_name": "azimuth of maximum positive / negative elevation offset",
-               "units": "degree",
-               "comment": "clockwise from north; positive elevation offset -> negative TB offset"})
-    ds["tb_model_ele"] = xr.DataArray(
-        tbs_fine.astype("float32"),
-        dims=["ele_model", "N_Channels"],
-        coords={"ele_model": ele_fine, "N_Channels": ds["N_Channels"]},
-        attrs={"long_name": "modelled clear-sky TB as a function of elevation (RTTOV-gb)",
-               "units": "K",
-               "comment": "Tilt correction of the raw data in 04: corr = TB_model(ele) - "
-                          "TB_model(ele + tilt_angle*cos(azi - tilt_azimuth)); NaN = RTTOV failed"})
-    return ds
-
-def derive_tilt_and_model_curve(ds, args, tilts, angle_pairs, ns_pairs, max_gaps, conds, azi_pairs,
-                                ele_lowest=4.2, tilt_margin=0.2, chunk=36, verbose=True):
-    """
-    1) one tilt from all azimuth-scan elevations (weighted vector mean),
-    2) RTTOV-gb model curve TB(elevation), starting low enough for ele_lowest - tilt,
-    3) write tilt_angle, tilt_azimuth, tb_model_ele into ds.
-    ele_lowest: lowest elevation that occurs in the RAW files (BL scans), not only in the scan grid.
-    """
-    tilt, angle_pair = derive_single_tilt(tilts, angle_pairs, ns_pairs, max_gaps, conds, azi_pairs)
-    ele_min = max(1.0, round(ele_lowest - tilt - tilt_margin, 2))
-    ele_fine, tbs_fine = calc_tb_elevation_curve(args, ele_min=ele_min, chunk=chunk, verbose=verbose)
-    ds = add_tilt_to_dataset(ds, tilt, angle_pair, ele_fine, tbs_fine)
-    return ds, tilt, angle_pair
-'''
 ##############################################################################
 
 def derive_tilt_correction_mask(tilt, angle_pair, azimuths, args):
@@ -849,22 +750,7 @@ def derive_tilt_correction_mask(tilt, angle_pair, azimuths, args):
         6.6, 5.4, 5.0, 4.8, 4.2])
     corr_mask = np.full((len(elevations), len(azimuths),14), np.nan)
 
-    for i_elev, elevation in enumerate(elevations):
-        print("****************")
-        print(i_elev, elevation)
-        print("azimuths: ", azimuths)
-        print("angle_pair: ", angle_pair)
-        print("elevation: ", elevation)
-        print("tilt: ", tilt)
-
-#azimuths:  [  5.  15.  25.  35.  45.  55.  65.  75.  85.  95. 105. 115. 125. 135.
-# 145. 155. 165. 175. 185. 195. 205. 215. 225. 235. 245. 255. 265. 275.
-# 285. 295. 305. 315. 325. 335. 345. 355.]
-#angle_pair:  [np.float64(145.0), np.float64(325.0)]
-#elevation:  4.2
-#tilt:  0.14413537321463601
-
- 
+    for i_elev, elevation in enumerate(elevations): 
         tb_diffs = calc_TB_diffs_360deg4tilt(azimuths, angle_pair, args, ang0=elevation, tilt=tilt) # azi x ch
         corr_mask[i_elev,:,:] = -tb_diffs/2
 
@@ -923,7 +809,7 @@ if __name__=="__main__":
             calc_estimated_tilt(azis,dtbs, pair_labels,\
             args, elevation=ds["elevation"].values[i_elev],azi_pairs=azi_pairs)
 
-        
+        '''
         ################
         if abs(ele-15)<0.1:
             dtbs_test = dtbs
@@ -941,6 +827,7 @@ if __name__=="__main__":
             f.writelines("Tilt: "+str(tilt)+"°\n") 
             f.writelines("Angle_pair: "+str(angle_pair)+"°\n")
         ################
+        '''
 
         # Add this elevation to correction mask:
         dtbs_mod_all_elevs[i_elev,:,:] = -dtbs_mod
@@ -955,7 +842,7 @@ if __name__=="__main__":
     tilt, angle_pair = derive_single_tilt(tilts, angle_pairs, ns_pairs, max_gaps, conds, azi_pairs)
     tilt_corr_mask, elevations, azimuths = derive_tilt_correction_mask(tilt, angle_pair, ds["azimuth"].values, args)
 
-    check_func(dtbs_test , tilt_corr_mask, 15., elevations, azimuths)
+    # check_func(dtbs_test , tilt_corr_mask, 15., elevations, azimuths)
 
     time_t0 = ds["time"].mean().values
     ds["tilt_angle"] = xr.DataArray(
@@ -988,53 +875,6 @@ if __name__=="__main__":
                "comment": "Add to tb to obtain tilt-corrected TBs: tb_corr = tb + tilt_corr(ele, azi); "
                           "0 at zenith"})
     ds["corr_elevation"].attrs = {"long_name": "elevations of the tilt correction table", "units": "degree"}
-
-
-    # Estimate one tilt from all azimuth-scan elevations + model curve for 04:
-    #ds, tilt, angle_pair = derive_tilt_and_model_curve(ds, args, tilts,\
-    #    angle_pairs, ns_pairs, max_gaps, conds, azi_pairs, ele_lowest=4.2)
-    '''
-    tilt, angle_pair = derive_single_tilt(tilts,\
-        angle_pairs, ns_pairs, max_gaps, conds, azi_pairs)
-    ###
-    # Add correction mask:
-    ele_min = max(1.0, round(ele_lowest - tilt - tilt_margin, 2))
-    ele_fine, tbs_fine = calc_tb_elevation_curve(args, ele_min=ele_min, chunk=chunk, verbose=verbose)
-    ds = add_tilt_to_dataset(ds, tilt, angle_pair, ele_fine, tbs_fine)
-    
-
-    ####
-    # ADDING CORRECTION:
-    ds["tb_model_ele"] = xr.DataArray(
-        tbs_fine.astype("float32"),
-        dims=["ele_model", "N_Channels"],
-        coords={"ele_model": ELE_FINE, "N_Channels": ds["N_Channels"]},
-        attrs={"long_name": "modelled clear-sky TB as a function of elevation (RTTOV-gb)",
-               "units": "K",
-               "comment": "Used for the tilt correction of the raw data: "
-                          "corr = TB_model(ele) - TB_model(ele + tilt_angle*cos(azi - tilt_azimuth))"})
-
-    ########
-    ds["tilt_corr"] = xr.DataArray(
-        dtbs_mod_all_elevs,
-        dims=["elevation", "azimuth", "N_Channels"],
-        coords={
-            "elevation":  ds["elevation"],
-            "azimuth":    ds["azimuth"],
-            "N_Channels":    ds["N_Channels"],
-        },
-        attrs={"long_name": "tilt correction", "units": "K",
-               "comment": "Add this mask from TBs to receive tilt corrected values"}
-    )
-    tb_tilt_corr = ds["tb"].values + dtbs_mod_all_elevs            # (time, ele, azi, 14) + (ele, azi, 14)
-    ds["tb_tilt_corr"] = xr.DataArray(
-        tb_tilt_corr,
-        dims=ds["tb"].dims, 
-        coords=ds["tb"].coords,
-        attrs={"long_name": "tilt correction", "units": "K",
-               "comment": "Add this mask from TBs to receive tilt corrected values"}
-    )  
-    '''
 
     site_file = args.infile
     ds.to_netcdf(site_file.replace("_obs.nc", "_tiltcorr.nc"))
